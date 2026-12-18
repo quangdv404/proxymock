@@ -48,7 +48,7 @@ struct DomainFilterView: View {
                                 .font(.caption).foregroundStyle(.red)
                             Label("**Allow List** — only matching domains are captured & logged, everything else bypasses MITM", systemImage: "checkmark.circle")
                                 .font(.caption).foregroundStyle(.green)
-                            Text("By default, all proxy traffic is passed-through silently. You MUST add domains to the Allow List to mock, map, or inspect them.")
+                            Text("By default, all proxy traffic is captured, logged, and processed. Add an Allow List only when you want to restrict inspection to specific domains.")
                                 .font(.caption).foregroundStyle(.secondary).padding(.top, 2)
                         }.padding(4)
                     }
@@ -71,7 +71,7 @@ struct DomainFilterView: View {
                             }
 
                             if allowRules.isEmpty {
-                                Text("No allow rules — all traffic is captured")
+                                Text("No allow rules — all traffic is captured and processed")
                                     .font(.caption).foregroundStyle(.secondary).italic()
                                     .frame(maxWidth: .infinity).padding(.vertical, 8)
                             } else {

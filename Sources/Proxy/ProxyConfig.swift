@@ -32,14 +32,16 @@ struct ProxyConfig: Sendable {
             return matchesDomain(host: host, rules: allowRules) ? .process : .passthrough
         }
 
-        // 2. Default architecture: bypass everything (passthrough)
-        return .passthrough
+        // 2. With no allow list, process all traffic by default so the proxy behaves
+        // like a network inspector. Passthrough remains available by adding an
+        // explicit allow list and leaving unrelated domains out of it.
+        return .process
     }
 
     private func matchesDomain(host: String, rules: [DomainFilterRule]) -> Bool {
-        let h = host.lowercased()
+        let h = normalizedHost(host)
         return rules.contains { rule in
-            let domain = rule.domain.lowercased()
+            let domain = normalizedHost(rule.domain)
             if h == domain { return true }
             if h.hasSuffix("." + domain) { return true }
             if domain.contains("*") {
@@ -52,9 +54,39 @@ struct ProxyConfig: Sendable {
     }
 
     private func extractHost(from url: String) -> String {
-        if !url.contains("://") && !url.hasPrefix("/") {
-            return url.split(separator: ":").first.map(String.init) ?? url
+        if url.contains("://"), let parsedURL = URL(string: url), let host = parsedURL.host {
+            return normalizedHost(host)
         }
-        return URL(string: url)?.host ?? url
+        return normalizedHost(url)
+    }
+
+    /// Normalizes values coming from CONNECT targets, Host headers, URLs, and the
+    /// domain filter editor. In particular, `host:443` must match `host`.
+    private func normalizedHost(_ value: String) -> String {
+        var candidate = value.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Be tolerant if a raw request line is ever passed in accidentally.
+        if let firstToken = candidate.split(whereSeparator: { $0.isWhitespace }).first {
+            candidate = String(firstToken)
+        }
+
+        if candidate.contains("://"), let parsedURL = URL(string: candidate), let host = parsedURL.host {
+            candidate = host
+        } else {
+            candidate = candidate.split(separator: "/", maxSplits: 1).first.map(String.init) ?? candidate
+        }
+
+        // Preserve IPv6 literals in brackets, but remove an explicit port.
+        if candidate.hasPrefix("["), let closingBracket = candidate.firstIndex(of: "]") {
+            candidate = String(candidate[candidate.index(after: candidate.startIndex)..<closingBracket])
+        } else if let colon = candidate.lastIndex(of: ":"),
+                  Int(candidate[candidate.index(after: colon)...]) != nil {
+            candidate = String(candidate[..<colon])
+        }
+
+        return candidate
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            .lowercased()
     }
 }
