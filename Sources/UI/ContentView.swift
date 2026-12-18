@@ -23,7 +23,9 @@ struct ContentView: View {
                 } label: {
                     HStack(spacing: 8) {
                         Image(systemName: "iphone.gen1")
+                            .foregroundStyle(.blue)
                         Text("Connect Device...")
+                            .foregroundStyle(.blue)
                         Spacer()
                     }
                     .font(.caption)
@@ -31,7 +33,9 @@ struct ContentView: View {
                     .padding(.bottom, 12)
                 }
                 .buttonStyle(.plain)
-                .foregroundStyle(.blue)
+                .sheet(isPresented: $showConnectDevice) {
+                    ConnectDeviceView(proxyPort: appState.port)
+                }
                 
                 // Proxy status badge
                 HStack(spacing: 8) {
@@ -52,42 +56,81 @@ struct ContentView: View {
             }
             .navigationSplitViewColumnWidth(min: 180, ideal: 210, max: 260)
         } detail: {
-            switch appState.selectedSidebarItem {
-            case .dashboard:
+            ZStack {
                 DashboardView()
-            case .logs:
+                    .opacity(appState.selectedSidebarItem == .dashboard ? 1 : 0)
+                    .allowsHitTesting(appState.selectedSidebarItem == .dashboard)
+                    .accessibilityHidden(appState.selectedSidebarItem != .dashboard)
+                    .zIndex(appState.selectedSidebarItem == .dashboard ? 1 : 0)
+
                 LogListView()
-            case .mockRules:
+                    .opacity(appState.selectedSidebarItem == .logs ? 1 : 0)
+                    .allowsHitTesting(appState.selectedSidebarItem == .logs)
+                    .accessibilityHidden(appState.selectedSidebarItem != .logs)
+                    .zIndex(appState.selectedSidebarItem == .logs ? 1 : 0)
+
                 MockRulesView()
-            case .breakpoints:
+                    .opacity(appState.selectedSidebarItem == .mockRules ? 1 : 0)
+                    .allowsHitTesting(appState.selectedSidebarItem == .mockRules)
+                    .accessibilityHidden(appState.selectedSidebarItem != .mockRules)
+                    .zIndex(appState.selectedSidebarItem == .mockRules ? 1 : 0)
+
                 BreakpointsView()
-            case .mapLocal:
+                    .opacity(appState.selectedSidebarItem == .breakpoints ? 1 : 0)
+                    .allowsHitTesting(appState.selectedSidebarItem == .breakpoints)
+                    .accessibilityHidden(appState.selectedSidebarItem != .breakpoints)
+                    .zIndex(appState.selectedSidebarItem == .breakpoints ? 1 : 0)
+
                 MapLocalView()
-            case .mapRemote:
+                    .opacity(appState.selectedSidebarItem == .mapLocal ? 1 : 0)
+                    .allowsHitTesting(appState.selectedSidebarItem == .mapLocal)
+                    .accessibilityHidden(appState.selectedSidebarItem != .mapLocal)
+                    .zIndex(appState.selectedSidebarItem == .mapLocal ? 1 : 0)
+
                 MapRemoteView()
-            case .domainFilter:
+                    .opacity(appState.selectedSidebarItem == .mapRemote ? 1 : 0)
+                    .allowsHitTesting(appState.selectedSidebarItem == .mapRemote)
+                    .accessibilityHidden(appState.selectedSidebarItem != .mapRemote)
+                    .zIndex(appState.selectedSidebarItem == .mapRemote ? 1 : 0)
+
                 DomainFilterView()
-            case .throttle:
+                    .opacity(appState.selectedSidebarItem == .domainFilter ? 1 : 0)
+                    .allowsHitTesting(appState.selectedSidebarItem == .domainFilter)
+                    .accessibilityHidden(appState.selectedSidebarItem != .domainFilter)
+                    .zIndex(appState.selectedSidebarItem == .domainFilter ? 1 : 0)
+
                 ThrottleView()
-            case .compose:
+                    .opacity(appState.selectedSidebarItem == .throttle ? 1 : 0)
+                    .allowsHitTesting(appState.selectedSidebarItem == .throttle)
+                    .accessibilityHidden(appState.selectedSidebarItem != .throttle)
+                    .zIndex(appState.selectedSidebarItem == .throttle ? 1 : 0)
+
                 ComposeView()
-            case .push:
+                    .opacity(appState.selectedSidebarItem == .compose ? 1 : 0)
+                    .allowsHitTesting(appState.selectedSidebarItem == .compose)
+                    .accessibilityHidden(appState.selectedSidebarItem != .compose)
+                    .zIndex(appState.selectedSidebarItem == .compose ? 1 : 0)
+
                 PushNotificationView()
-            case .settings:
+                    .opacity(appState.selectedSidebarItem == .push ? 1 : 0)
+                    .allowsHitTesting(appState.selectedSidebarItem == .push)
+                    .accessibilityHidden(appState.selectedSidebarItem != .push)
+                    .zIndex(appState.selectedSidebarItem == .push ? 1 : 0)
+
                 SettingsView()
+                    .opacity(appState.selectedSidebarItem == .settings ? 1 : 0)
+                    .allowsHitTesting(appState.selectedSidebarItem == .settings)
+                    .accessibilityHidden(appState.selectedSidebarItem != .settings)
+                    .zIndex(appState.selectedSidebarItem == .settings ? 1 : 0)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        // Breakpoint editor overlay
+        // Breakpoint session overlay (Proxyman)
         .sheet(isPresented: Binding(
             get: { appState.breakpointManager.hasPending },
-            set: { if !$0 { appState.breakpointManager.drop() } }
+            set: { if !$0 { appState.breakpointManager.cancelAll() } }
         )) {
-            if let edit = appState.breakpointManager.pendingEdit {
-                BreakpointEditorView(edit: edit)
-            }
-        }
-        .sheet(isPresented: $showConnectDevice) {
-            ConnectDeviceView(proxyPort: appState.port)
+            BreakpointSessionView()
         }
     }
 }

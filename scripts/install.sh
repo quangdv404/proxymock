@@ -90,11 +90,22 @@ echo "📍 App bundle created at:"
 echo "   $APP_BUNDLE"
 echo ""
 
+AUTO_INSTALL=false
+if [[ "$1" == "-y" || "$1" == "--yes" ]]; then
+    AUTO_INSTALL=true
+fi
+
 # Ask to install to /Applications
-read -p "📲 Install to $INSTALL_DIR? (y/n) " -n 1 -r
-echo ""
+if [ "$AUTO_INSTALL" = true ]; then
+    REPLY="y"
+else
+    read -p "📲 Install to $INSTALL_DIR? (y/n) " -n 1 -r
+    echo ""
+fi
+
 if [[ $REPLY =~ ^[Yy]$ ]]; then
     echo "📲 Installing to $INSTALL_DIR..."
+    rm -rf "$INSTALL_DIR/$APP_NAME.app"
     cp -R "$APP_BUNDLE" "$INSTALL_DIR/"
     echo "✅ ProxyMock.app installed to $INSTALL_DIR"
     echo ""

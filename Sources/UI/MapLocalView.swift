@@ -4,7 +4,6 @@ import AppKit
 struct MapLocalView: View {
     @Environment(AppState.self) private var appState
     @State private var editingRule: MapLocalRule?
-    @State private var expandedGroups: Set<String> = []
 
     private var groupedRules: [(String, [MapLocalRule])] {
         let grouped = Dictionary(grouping: appState.mapLocalRules, by: { $0.group.trimmingCharacters(in: .whitespaces) })
@@ -15,19 +14,26 @@ struct MapLocalView: View {
         }
     }
 
+    private var allGroups: Set<String> {
+        Set(groupedRules.map { $0.0 })
+    }
+
+    private var allCollapsed: Bool {
+        let groups = allGroups
+        return !groups.isEmpty && appState.mapLocalCollapsedGroups.isSuperset(of: groups)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
                 Text("Map Local").font(.headline)
                 
                 if !appState.mapLocalRules.isEmpty {
-                    let allGroups = Set(groupedRules.map { $0.0 })
-                    let allCollapsed = expandedGroups.count == allGroups.count && !allGroups.isEmpty
                     Button(action: {
                         if allCollapsed {
-                            expandedGroups.removeAll()
+                            appState.mapLocalCollapsedGroups.removeAll()
                         } else {
-                            expandedGroups = allGroups
+                            appState.mapLocalCollapsedGroups = allGroups
                         }
                     }) {
                         Text(allCollapsed ? "Expand All" : "Collapse All")
@@ -78,45 +84,18 @@ struct MapLocalView: View {
                     ForEach(groupedRules, id: \.0) { groupName, rules in
                         DisclosureGroup(
                             isExpanded: Binding(
-                                get: { !expandedGroups.contains(groupName) },
+                                get: { !appState.mapLocalCollapsedGroups.contains(groupName) },
                                 set: { isExpanded in
                                     if isExpanded {
-                                        expandedGroups.remove(groupName)
+                                        appState.mapLocalCollapsedGroups.remove(groupName)
                                     } else {
-                                        expandedGroups.insert(groupName)
+                                        appState.mapLocalCollapsedGroups.insert(groupName)
                                     }
                                 }
                             ),
                             content: {
                                 ForEach(rules) { rule in
-                                    HStack(spacing: 12) {
-                                        Toggle("", isOn: Binding(
-                                            get: { rule.isEnabled },
-                                            set: { val in var r = rule; r.isEnabled = val; appState.updateMapLocalRule(r) }
-                                        )).labelsHidden()
-
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(rule.name).font(.headline)
-                                            HStack(spacing: 6) {
-                                                Text(rule.httpMethod).font(.caption.monospaced().bold())
-                                                    .foregroundStyle(.white).padding(.horizontal, 4).padding(.vertical, 1)
-                                                    .background(.blue).clipShape(RoundedRectangle(cornerRadius: 3))
-                                                Text(rule.urlPattern).font(.caption.monospaced()).foregroundStyle(.secondary)
-                                            }
-                                            if rule.source == .file {
-                                                Text("→ File: \(rule.localFilePath.isEmpty ? "None" : (rule.localFilePath as NSString).lastPathComponent)")
-                                                    .font(.caption.monospaced()).foregroundStyle(.green).lineLimit(1)
-                                            } else {
-                                                Text("→ Inline Text")
-                                                    .font(.caption.monospaced()).foregroundStyle(.blue).lineLimit(1)
-                                            }
-                                        }
-                                        Spacer()
-                                        Text("\(rule.statusCode)").font(.caption.monospaced().bold()).foregroundStyle(.green)
-                                        Button { editingRule = rule } label: { Image(systemName: "pencil") }.buttonStyle(.plain)
-                                        Button { appState.deleteMapLocalRule(id: rule.id) } label: { Image(systemName: "trash").foregroundStyle(.red) }.buttonStyle(.plain)
-                                    }
-                                    .padding(.horizontal, 24).opacity(rule.isEnabled ? 1 : 0.5)
+                                    MapLocalRuleRow(rule: rule, onEdit: { editingRule = rule })
                                 }
                             },
                             label: {
@@ -169,34 +148,145 @@ struct MapLocalView: View {
     }
 }
 
-struct MapLocalGroupHeader: View {
-    let groupName: String
-    let rules: [MapLocalRule]
+struct MapLocalRuleRow: View {
+    let rule: MapLocalRule
+    let onEdit: () -> Void
     @Environment(AppState.self) private var appState
 
     var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: groupName.isEmpty ? "folder.badge.minus" : "folder.fill")
-                .foregroundStyle(.blue)
-            Text(groupName.isEmpty ? "Uncategorized" : groupName)
-                .font(.headline)
-                .foregroundStyle(.primary)
-            Spacer()
-            
-            let allEnabled = rules.allSatisfy { $0.isEnabled }
-            
+        HStack(spacing: 12) {
+            Toggle("", isOn: Binding(
+                get: { rule.isEnabled },
+                set: { val in
+                    var r = rule
+                    r.isEnabled = val
+                    appState.updateMapLocalRule(r)
+                }
+            ))
+            .labelsHidden()
+            .help("Enable or disable this rule")
+
+            // Full clickable row content area for editing
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(rule.name)
+                        .font(.headline)
+                        .foregroundStyle(rule.isEnabled ? .primary : .secondary)
+
+                    HStack(spacing: 6) {
+                        Text(rule.httpMethod)
+                            .font(.caption.monospaced().bold())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(methodColor(rule.httpMethod))
+                            .clipShape(RoundedRectangle(cornerRadius: 3))
+
+                        Text(rule.urlPattern)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+
+                    if rule.source == .file {
+                        Text("→ File: \(rule.localFilePath.isEmpty ? "None" : (rule.localFilePath as NSString).lastPathComponent)")
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.green)
+                            .lineLimit(1)
+                    } else {
+                        Text("→ Inline Text")
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.blue)
+                            .lineLimit(1)
+                    }
+                }
+
+                Spacer()
+
+                Text("\(rule.statusCode)")
+                    .font(.caption.monospaced().bold())
+                    .foregroundStyle(rule.statusCode >= 400 ? Color.red : Color.green)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background((rule.statusCode >= 400 ? Color.red : Color.green).opacity(0.12))
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                onEdit()
+            }
+
             Button {
-                let ruleIds = Set(rules.map { $0.id })
-                appState.mapLocalRules.removeAll { ruleIds.contains($0.id) }
-                appState.saveMapLocalRules()
+                onEdit()
+            } label: {
+                Image(systemName: "pencil")
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help("Edit Rule")
+
+            Button {
+                appState.deleteMapLocalRule(id: rule.id)
             } label: {
                 Image(systemName: "trash")
                     .foregroundStyle(.red)
             }
             .buttonStyle(.plain)
-            .help("Delete Folder and all its rules")
-            
-            Toggle(allEnabled ? "" : "", isOn: Binding(
+            .help("Delete Rule")
+        }
+        .padding(.vertical, 4)
+        .padding(.horizontal, 16)
+        .opacity(rule.isEnabled ? 1 : 0.6)
+    }
+
+    private func methodColor(_ method: String) -> Color {
+        switch method.uppercased() {
+        case "GET": return .blue
+        case "POST": return .green
+        case "PUT": return .orange
+        case "DELETE": return .red
+        case "PATCH": return .purple
+        default: return .gray
+        }
+    }
+}
+
+struct MapLocalGroupHeader: View {
+    let groupName: String
+    let rules: [MapLocalRule]
+    @Environment(AppState.self) private var appState
+
+    private func toggleExpand() {
+        withAnimation(.easeInOut(duration: 0.15)) {
+            if appState.mapLocalCollapsedGroups.contains(groupName) {
+                appState.mapLocalCollapsedGroups.remove(groupName)
+            } else {
+                appState.mapLocalCollapsedGroups.insert(groupName)
+            }
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            // Folder icon & Title — clickable to toggle expand/collapse
+            HStack(spacing: 6) {
+                Image(systemName: groupName.isEmpty ? "folder.badge.minus" : "folder.fill")
+                    .foregroundStyle(.blue)
+
+                Text(groupName.isEmpty ? "Uncategorized" : groupName)
+                    .font(.headline)
+                    .foregroundStyle(.primary)
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                toggleExpand()
+            }
+            .help("Click to expand or collapse")
+
+            let allEnabled = !rules.isEmpty && rules.allSatisfy { $0.isEnabled }
+
+            // Toggle category positioned directly next to category name
+            Toggle("", isOn: Binding(
                 get: { allEnabled },
                 set: { val in
                     var updatedRules = appState.mapLocalRules
@@ -211,9 +301,36 @@ struct MapLocalGroupHeader: View {
             ))
             .toggleStyle(.switch)
             .controlSize(.mini)
+            .labelsHidden()
+            .help("Enable or disable all rules in \(groupName.isEmpty ? "Uncategorized" : groupName)")
+
+            // Count & empty header area also clickable to toggle expand/collapse
+            HStack(spacing: 6) {
+                Text("(\(rules.count))")
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+
+                Spacer()
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                toggleExpand()
+            }
+
+            Button {
+                let ruleIds = Set(rules.map { $0.id })
+                appState.mapLocalRules.removeAll { ruleIds.contains($0.id) }
+                appState.mapLocalCollapsedGroups.remove(groupName)
+                appState.saveMapLocalRules()
+            } label: {
+                Image(systemName: "trash")
+                    .foregroundStyle(.red)
+            }
+            .buttonStyle(.plain)
+            .help("Delete Folder and all its rules")
         }
         .padding(.vertical, 4)
-        .padding(.horizontal, 16)
+        .padding(.horizontal, 8)
     }
 }
 

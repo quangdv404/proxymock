@@ -20,6 +20,8 @@ final class AppState {
     var mapLocalRules: [MapLocalRule] = []
     var mapRemoteRules: [MapRemoteRule] = []
     var draftMapLocalRule: MapLocalRule?
+    var mapLocalCollapsedGroups: Set<String> = []
+    var draftBreakpointRule: BreakpointRule?
 
     // Domain filter
     var domainFilterMode: DomainFilterMode = .disabled

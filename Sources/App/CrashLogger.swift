@@ -114,7 +114,22 @@ private func globalSignalHandler(
             _ = Darwin.write(fd, start, 4 - idx)
         }
 
-        ") ===\n(Stack unavailable — async-signal-safe handler only)\n============================================\n\n"
+        ") ===\n"
+            .withCString { _ = Darwin.write(fd, $0, strlen($0)) }
+
+        typealias P = UnsafeMutableRawPointer?
+        var frames: (P,P,P,P,P,P,P,P,P,P,P,P,P,P,P,P,P,P,P,P,P,P,P,P,P,P,P,P,P,P,P,P) =
+            (nil,nil,nil,nil,nil,nil,nil,nil,nil,nil,nil,nil,nil,nil,nil,nil,
+             nil,nil,nil,nil,nil,nil,nil,nil,nil,nil,nil,nil,nil,nil,nil,nil)
+
+        withUnsafeMutablePointer(to: &frames) { ptr in
+            ptr.withMemoryRebound(to: UnsafeMutableRawPointer?.self, capacity: 32) { buffer in
+                let count = backtrace(buffer, 32)
+                backtrace_symbols_fd(buffer, count, fd)
+            }
+        }
+
+        "============================================\n\n"
             .withCString { _ = Darwin.write(fd, $0, strlen($0)) }
     }
 

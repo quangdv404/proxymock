@@ -9,6 +9,7 @@ struct PrettyJSONView: View {
     @Binding var text: String
     var isReadOnly: Bool = false
     var showToolbar: Bool = true
+    var allowFullscreen: Bool = true
     var minHeight: CGFloat = 200
 
     @State private var coordinator: JSONEditorView.Coordinator?
@@ -72,7 +73,7 @@ struct PrettyJSONView: View {
             editorHeight = max(minHeight, editorHeight)
             dragStartHeight = editorHeight
         }
-        .sheet(isPresented: $showFullscreen) {
+        .sheet(isPresented: allowFullscreen ? $showFullscreen : .constant(false)) {
             FullscreenJSONEditor(text: $text, isReadOnly: isReadOnly)
         }
     }
@@ -158,18 +159,20 @@ struct PrettyJSONView: View {
                 .help("Find & Replace (⌘H)")
             }
 
-            Divider().frame(height: 14)
+            if allowFullscreen {
+                Divider().frame(height: 14)
 
-            // Fullscreen
-            Button {
-                showFullscreen = true
-            } label: {
-                Image(systemName: "arrow.up.left.and.arrow.down.right")
-                    .font(.caption)
+                // Fullscreen
+                Button {
+                    showFullscreen = true
+                } label: {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .font(.caption)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("Edit in fullscreen")
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .help("Edit in fullscreen")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)

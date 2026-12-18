@@ -96,6 +96,7 @@ final class ProxyServer {
                 let logHandler = self.onLog ?? { _ in }
                 let engine = self.mockEngine
                 let mitmOn = self.mitmEnabled
+                let bpm = self.breakpointManager
 
                 let thread = Thread {
                     let handler = ConnectionHandler(
@@ -103,6 +104,7 @@ final class ProxyServer {
                         mockEngine: engine,
                         config: config,
                         mitmEnabled: mitmOn,
+                        breakpointManager: bpm,
                         onLog: logHandler
                     )
                     handler.handle()

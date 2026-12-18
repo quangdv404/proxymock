@@ -123,12 +123,27 @@ struct LogListView: View {
                                             Button("Create Map Local for \(selectedLogIDs.count) Selected…") {
                                                 showBulkSheet = true
                                             }
+                                            Button("Create Breakpoints for \(selectedLogIDs.count) Selected") {
+                                                for id in selectedLogIDs {
+                                                    if let item = filteredLogs.first(where: { $0.id == id }) {
+                                                        let rule = makeBreakpointRule(from: item)
+                                                        appState.breakpointManager.addRule(rule)
+                                                    }
+                                                }
+                                                appState.selectedSidebarItem = .breakpoints
+                                            }
                                         } else {
                                             Button("Create Map Local…") {
                                                 selectedLogIDs = [log.id]
                                                 let newRule = makeMapLocalRule(from: log)
                                                 appState.draftMapLocalRule = newRule
                                                 appState.selectedSidebarItem = .mapLocal
+                                            }
+                                            Button("Create Breakpoint…") {
+                                                selectedLogIDs = [log.id]
+                                                let newRule = makeBreakpointRule(from: log)
+                                                appState.draftBreakpointRule = newRule
+                                                appState.selectedSidebarItem = .breakpoints
                                             }
                                         }
 
@@ -219,6 +234,37 @@ struct LogListView: View {
         }
 
         return rule
+    }
+
+    private func makeBreakpointRule(from log: NetworkLog) -> BreakpointRule {
+        var name = "Break "
+        if let comps = URLComponents(string: log.url) {
+            let lastComp = URL(fileURLWithPath: comps.path).lastPathComponent
+            name += lastComp.isEmpty ? (comps.host ?? "API") : lastComp
+        } else {
+            name += "API"
+        }
+
+        var pattern = log.url
+        if let comps = URLComponents(string: log.url) {
+            var clean = comps.scheme ?? "https"
+            clean += "://"
+            clean += comps.host ?? ""
+            if let port = comps.port { clean += ":\(port)" }
+            clean += comps.path
+            pattern = clean + "*"
+        } else {
+            pattern = log.url + "*"
+        }
+
+        return BreakpointRule(
+            name: name,
+            isEnabled: true,
+            urlPattern: pattern,
+            httpMethod: log.method,
+            breakOnRequest: false,
+            breakOnResponse: true
+        )
     }
 }
 

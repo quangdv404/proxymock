@@ -45,18 +45,22 @@ final class ConnectionHandler: @unchecked Sendable {
     let config: ProxyConfig
     let mitmEnabled: Bool
     let onLog: @Sendable (NetworkLog) -> Void
+    /// Weak reference to BreakpointManager — only accessed via DispatchQueue.main
+    let breakpointManager: BreakpointManager?
 
     init(
         clientFd: Int32,
         mockEngine: MockEngine,
         config: ProxyConfig,
         mitmEnabled: Bool,
+        breakpointManager: BreakpointManager?,
         onLog: @escaping @Sendable (NetworkLog) -> Void
     ) {
         self.clientFd = clientFd
         self.mockEngine = mockEngine
         self.config = config
         self.mitmEnabled = mitmEnabled
+        self.breakpointManager = breakpointManager
         self.onLog = onLog
     }
 
@@ -187,8 +191,39 @@ final class ConnectionHandler: @unchecked Sendable {
         )
         onLog(pendingLog)
 
-        // 6. Check Map Local rules
-        if let mapLocal = matchMapLocal(method: httpRequest.method, url: fullURL, requestBody: httpRequest.body.loggableString) {
+        // 6. Breakpoint — Request direction
+        var effectiveMethod = httpRequest.method
+        var effectiveURL = fullURL
+        var effectiveBody = httpRequest.body
+        var effectiveHeaders = httpRequest.headersDict
+        var breakOnResponse = false
+        var didBreakOnRequest = false
+
+        if shouldBreak(method: httpRequest.method, url: fullURL, direction: .request) {
+            didBreakOnRequest = true
+            let edit = BreakpointEdit(
+                direction: .request,
+                method: httpRequest.method,
+                url: fullURL,
+                headers: httpRequest.headersDict,
+                body: httpRequest.body.loggableString
+            )
+            guard let result = pauseForBreakpoint(edit: edit) else {
+                // User aborted the request (Proxyman behavior: 503 Service Unavailable)
+                let dropResp = buildHTTPResponse(statusCode: 503, headers: ["Content-Type": "text/plain", "Connection": "close"],
+                                                 body: "503 Service Unavailable (Aborted by Proxyman Breakpoint)".data(using: .utf8)!)
+                sslWrite(sslContext, data: dropResp)
+                return
+            }
+            effectiveMethod = result.modified.method
+            effectiveURL = result.modified.url
+            effectiveBody = result.modified.body.data(using: .utf8) ?? httpRequest.body
+            effectiveHeaders = result.modified.headers
+            breakOnResponse = result.breakOnResponse
+        }
+
+        // 7. Check Map Local rules
+        if let mapLocal = matchMapLocal(method: effectiveMethod, url: effectiveURL, requestBody: effectiveBody.loggableString) {
             if mapLocal.delaySeconds > 0 {
                 Thread.sleep(forTimeInterval: mapLocal.delaySeconds)
             }
@@ -196,9 +231,9 @@ final class ConnectionHandler: @unchecked Sendable {
             let headers = ["Content-Type": mapLocal.contentType, "X-ProxyMock-MapLocal": "true"]
             let log = NetworkLog(
                 id: logId,
-                method: httpRequest.method, url: fullURL,
-                requestHeaders: httpRequest.headersDict,
-                requestBody: httpRequest.body.loggableString,
+                method: effectiveMethod, url: effectiveURL,
+                requestHeaders: effectiveHeaders,
+                requestBody: effectiveBody.loggableString,
                 responseStatusCode: mapLocal.statusCode,
                 responseHeaders: headers, responseBody: responseBody.loggableString,
                 duration: Date().timeIntervalSince(startTime), isMocked: true, isHTTPS: true
@@ -209,13 +244,13 @@ final class ConnectionHandler: @unchecked Sendable {
             return
         }
 
-        // 7. Check Mock rules
-        if let mockRule = mockEngine.matchRule(method: httpRequest.method, url: fullURL, rules: config.mockRules) {
+        // 8. Check Mock rules
+        if let mockRule = mockEngine.matchRule(method: effectiveMethod, url: effectiveURL, rules: config.mockRules) {
             let log = NetworkLog(
                 id: logId,
-                method: httpRequest.method, url: fullURL,
-                requestHeaders: httpRequest.headersDict,
-                requestBody: httpRequest.body.loggableString,
+                method: effectiveMethod, url: effectiveURL,
+                requestHeaders: effectiveHeaders,
+                requestBody: effectiveBody.loggableString,
                 responseStatusCode: mockRule.responseStatusCode,
                 responseHeaders: mockRule.responseHeaders, responseBody: mockRule.responseBody,
                 duration: Date().timeIntervalSince(startTime), isMocked: true, isHTTPS: true
@@ -227,30 +262,38 @@ final class ConnectionHandler: @unchecked Sendable {
             return
         }
 
-        // 8. Forward to the real server via URLSession
+        // 9. Forward to the real server via URLSession
         let semaphore = DispatchSemaphore(value: 0)
         var responseLog: NetworkLog?
         var responseHTTP: Data?
 
         // Apply map remote if matched
-        let targetURL = applyMapRemote(method: httpRequest.method, url: fullURL) ?? fullURL
+        let targetURL = applyMapRemote(method: effectiveMethod, url: effectiveURL) ?? effectiveURL
 
         guard let url = URL(string: targetURL) else { return }
         var urlRequest = URLRequest(url: url)
-        urlRequest.httpMethod = httpRequest.method
-        for (key, value) in httpRequest.headers {
+        urlRequest.httpMethod = effectiveMethod
+        for (key, value) in effectiveHeaders {
             let lk = key.lowercased()
-            if lk == "proxy-connection" || lk == "proxy-authorization" || lk == "host" || lk == "content-length" || lk == "transfer-encoding" || lk == "expect" { continue }
+            if lk == "proxy-connection" || lk == "proxy-authorization" || lk == "host" || lk == "content-length" || lk == "transfer-encoding" || lk == "expect" || lk == "accept-encoding" { continue }
             urlRequest.setValue(value, forHTTPHeaderField: key)
         }
         urlRequest.setValue(host, forHTTPHeaderField: "Host")
-        if !httpRequest.body.isEmpty { urlRequest.httpBody = httpRequest.body }
+        if !effectiveBody.isEmpty { urlRequest.httpBody = effectiveBody }
         urlRequest.timeoutInterval = 30
 
         // Add throttle delay
         if config.isThrottleEnabled && config.throttleLatencyMs > 0 {
             Thread.sleep(forTimeInterval: Double(config.throttleLatencyMs) / 1000.0)
         }
+
+        // Capture mutable vars as immutable constants for use inside the concurrent closure
+        let capturedMethod = effectiveMethod
+        let capturedURL = effectiveURL
+        let capturedBody = effectiveBody
+        let capturedHeaders = effectiveHeaders
+        let capturedBreakOnResp = breakOnResponse
+        let capturedDidBreakOnRequest = didBreakOnRequest
 
         let session = sharedNoProxySession
         session.dataTask(with: urlRequest) { data, response, error in
@@ -269,20 +312,59 @@ final class ConnectionHandler: @unchecked Sendable {
                 }
             }
             let bodyData = data ?? Data()
-            let bodyString = bodyData.loggableString
+
+            var finalStatusCode = statusCode
+            var finalRespHeaders = respHeaders
+            var finalBodyData = error != nil ? ("Error: \(error!.localizedDescription)".data(using: .utf8) ?? Data()) : bodyData
+
+            // Breakpoint — Response direction
+            // If request already hit breakpoint, only break on response if user clicked "Execute & Break on Response"
+            let shouldBreakResponse: Bool
+            if capturedDidBreakOnRequest {
+                shouldBreakResponse = capturedBreakOnResp
+            } else {
+                shouldBreakResponse = self.shouldBreak(method: capturedMethod, url: capturedURL, direction: .response)
+            }
+            if error == nil && shouldBreakResponse {
+                let (decodedBodyString, cleanRespHeaders) = self.decodeAndFormatResponseBody(data: bodyData, headers: respHeaders)
+                let edit = BreakpointEdit(
+                    direction: .response,
+                    method: capturedMethod,
+                    url: capturedURL,
+                    headers: cleanRespHeaders,
+                    body: decodedBodyString,
+                    statusCode: statusCode
+                )
+                if let result = self.pauseForBreakpoint(edit: edit) {
+                    finalStatusCode = result.modified.statusCode ?? statusCode
+                    finalRespHeaders = result.modified.headers
+                    finalBodyData = result.modified.body.data(using: .utf8) ?? finalBodyData
+                } else {
+                    // Aborted by user
+                    let dropResp = self.buildHTTPResponse(statusCode: 503, headers: ["Content-Type": "text/plain", "Connection": "close"],
+                                                          body: "503 Service Unavailable (Aborted by Proxyman Breakpoint)".data(using: .utf8)!)
+                    self.sslWrite(sslContext, data: dropResp)
+                    semaphore.signal()
+                    return
+                }
+            }
 
             let log = NetworkLog(
                 id: logId,
-                method: httpRequest.method, url: fullURL,
-                requestHeaders: httpRequest.headersDict,
-                requestBody: httpRequest.body.loggableString,
-                responseStatusCode: statusCode, responseHeaders: respHeaders,
-                responseBody: error != nil ? "Error: \(error!.localizedDescription)" : bodyString,
+                method: capturedMethod, url: capturedURL,
+                requestHeaders: capturedHeaders,
+                requestBody: capturedBody.loggableString,
+                responseStatusCode: finalStatusCode, responseHeaders: finalRespHeaders,
+                responseBody: error != nil ? "Error: \(error!.localizedDescription)" : finalBodyData.loggableString,
                 duration: Date().timeIntervalSince(startTime), isHTTPS: true
             )
             responseLog = log
-            let finalBodyData = error != nil ? ("Error: \(error!.localizedDescription)".data(using: .utf8) ?? Data()) : bodyData
-            responseHTTP = self.buildHTTPResponse(statusCode: statusCode, headers: respHeaders, body: finalBodyData)
+            // Tell client the connection will close to avoid keep-alive mismatch and browser retry loops
+            finalRespHeaders["Connection"] = "close"
+            finalRespHeaders.removeValue(forKey: "Keep-Alive")
+            finalRespHeaders.removeValue(forKey: "keep-alive")
+
+            responseHTTP = self.buildHTTPResponse(statusCode: finalStatusCode, headers: finalRespHeaders, body: finalBodyData)
             semaphore.signal()
         }.resume()
 
@@ -353,17 +435,47 @@ final class ConnectionHandler: @unchecked Sendable {
         )
         onLog(pendingLog)
 
+        // Breakpoint — Request direction
+        var effectiveMethod = request.method
+        var effectiveURL = request.fullURL
+        var effectiveBody = request.body
+        var effectiveHeaders = request.headersDict
+        var breakOnResponse = false
+        var didBreakOnRequest = false
+
+        if shouldBreak(method: request.method, url: request.fullURL, direction: .request) {
+            didBreakOnRequest = true
+            let edit = BreakpointEdit(
+                direction: .request,
+                method: request.method,
+                url: request.fullURL,
+                headers: request.headersDict,
+                body: request.body.loggableString
+            )
+            guard let result = pauseForBreakpoint(edit: edit) else {
+                let dropResp = HTTPParser.buildResponse(statusCode: 503, headers: ["Content-Type": "text/plain", "Connection": "close"],
+                                                       body: "503 Service Unavailable (Aborted by Proxyman Breakpoint)".data(using: .utf8)!)
+                _ = writeToSocket(clientFd, data: dropResp)
+                return
+            }
+            effectiveMethod = result.modified.method
+            effectiveURL = result.modified.url
+            effectiveBody = result.modified.body.data(using: .utf8) ?? request.body
+            effectiveHeaders = result.modified.headers
+            breakOnResponse = result.breakOnResponse
+        }
+
         // Check Map Local
-        if let mapLocal = matchMapLocal(method: request.method, url: request.fullURL, requestBody: request.body.loggableString) {
+        if let mapLocal = matchMapLocal(method: effectiveMethod, url: effectiveURL, requestBody: effectiveBody.loggableString) {
             if mapLocal.delaySeconds > 0 {
                 Thread.sleep(forTimeInterval: mapLocal.delaySeconds)
             }
             let body = loadLocalResponse(rule: mapLocal)
             let headers = ["Content-Type": mapLocal.contentType]
             let log = NetworkLog(
-                id: logId, method: request.method, url: request.fullURL,
-                requestHeaders: request.headersDict,
-                requestBody: request.body.loggableString,
+                id: logId, method: effectiveMethod, url: effectiveURL,
+                requestHeaders: effectiveHeaders,
+                requestBody: effectiveBody.loggableString,
                 responseStatusCode: mapLocal.statusCode, responseHeaders: headers,
                 responseBody: body.loggableString, duration: Date().timeIntervalSince(startTime), isMocked: true)
             onLog(log)
@@ -373,21 +485,32 @@ final class ConnectionHandler: @unchecked Sendable {
         }
 
         // Check Mock rules
-        if let mockRule = mockEngine.matchRule(method: request.method, url: request.fullURL, rules: config.mockRules) {
+        if let mockRule = mockEngine.matchRule(method: effectiveMethod, url: effectiveURL, rules: config.mockRules) {
             handleMockedResponse(request: request, rule: mockRule, logId: logId, startTime: startTime)
             return
         }
 
         // Apply Map Remote
-        let targetURL = applyMapRemote(method: request.method, url: request.fullURL) ?? request.fullURL
+        let targetURL = applyMapRemote(method: effectiveMethod, url: effectiveURL) ?? effectiveURL
 
         // Throttle delay
         if config.isThrottleEnabled && config.throttleLatencyMs > 0 {
             Thread.sleep(forTimeInterval: Double(config.throttleLatencyMs) / 1000.0)
         }
 
-        // Forward
-        forwardHTTPRequest(request: request, targetURL: targetURL, logId: logId, startTime: startTime)
+        // Forward (response-direction breakpoint handled inside forwardHTTPRequest)
+        forwardHTTPRequest(
+            request: request,
+            effectiveMethod: effectiveMethod,
+            effectiveURL: effectiveURL,
+            effectiveBody: effectiveBody,
+            effectiveHeaders: effectiveHeaders,
+            targetURL: targetURL,
+            logId: logId,
+            didBreakOnRequest: didBreakOnRequest,
+            breakOnResponse: breakOnResponse,
+            startTime: startTime
+        )
     }
 
     private func handleMockedResponse(request: ParsedHTTPRequest, rule: MockRule, logId: UUID, startTime: Date) {
@@ -411,22 +534,39 @@ final class ConnectionHandler: @unchecked Sendable {
         _ = writeToSocket(clientFd, data: resp)
     }
 
-    private func forwardHTTPRequest(request: ParsedHTTPRequest, targetURL: String, logId: UUID? = nil, startTime: Date) {
-        guard let url = URL(string: targetURL) else {
+    private func forwardHTTPRequest(
+        request: ParsedHTTPRequest,
+        effectiveMethod: String? = nil,
+        effectiveURL: String? = nil,
+        effectiveBody: Data? = nil,
+        effectiveHeaders: [String: String]? = nil,
+        targetURL: String? = nil,
+        logId: UUID? = nil,
+        didBreakOnRequest: Bool = false,
+        breakOnResponse: Bool = false,
+        startTime: Date
+    ) {
+        let method = effectiveMethod ?? request.method
+        let url = effectiveURL ?? request.fullURL
+        let body = effectiveBody ?? request.body
+        let headers = effectiveHeaders ?? request.headersDict
+        let target = targetURL ?? request.fullURL
+
+        guard let resolvedURL = URL(string: target) else {
             let errorBody = "Bad Gateway: Invalid URL".data(using: .utf8) ?? Data()
             let resp = HTTPParser.buildResponse(statusCode: 502, headers: ["Content-Type": "text/plain"], body: errorBody)
             _ = writeToSocket(clientFd, data: resp)
             return
         }
 
-        var urlRequest = URLRequest(url: url)
-        urlRequest.httpMethod = request.method
-        for (key, value) in request.headers {
+        var urlRequest = URLRequest(url: resolvedURL)
+        urlRequest.httpMethod = method
+        for (key, value) in headers {
             let lk = key.lowercased()
-            if lk == "proxy-connection" || lk == "proxy-authorization" || lk == "host" || lk == "content-length" || lk == "transfer-encoding" || lk == "expect" { continue }
+            if lk == "proxy-connection" || lk == "proxy-authorization" || lk == "host" || lk == "content-length" || lk == "transfer-encoding" || lk == "expect" || lk == "accept-encoding" { continue }
             urlRequest.setValue(value, forHTTPHeaderField: key)
         }
-        if !request.body.isEmpty { urlRequest.httpBody = request.body }
+        if !body.isEmpty { urlRequest.httpBody = body }
         urlRequest.timeoutInterval = 30
 
         let semaphore = DispatchSemaphore(value: 0)
@@ -434,43 +574,151 @@ final class ConnectionHandler: @unchecked Sendable {
 
         let session = sharedNoProxySession
         session.dataTask(with: urlRequest) { [weak self] data, response, error in
+            guard let self else { semaphore.signal(); return }
             let httpResponse = response as? HTTPURLResponse
             let statusCode = httpResponse?.statusCode ?? (error != nil ? 502 : 200)
-            var headers: [String: String] = [:]
+            var respHeaders: [String: String] = [:]
             if let headersDict = httpResponse?.allHeaderFields as? [String: String] {
-                headers = headersDict
+                respHeaders = headersDict
             } else if let headersDict = httpResponse?.allHeaderFields {
                 for (k, v) in headersDict {
                     if let kStr = k as? String, let vStr = v as? String {
-                        headers[kStr] = vStr
+                        respHeaders[kStr] = vStr
                     } else {
-                        headers[String(describing: k)] = String(describing: v)
+                        respHeaders[String(describing: k)] = String(describing: v)
                     }
                 }
             }
             let bodyData = data ?? Data()
-            let bodyString = bodyData.loggableString
 
-            if let logId = logId {
-                let log = NetworkLog(
-                    id: logId,
-                    method: request.method, url: request.fullURL,
-                    requestHeaders: request.headersDict,
-                    requestBody: request.body.loggableString,
-                    responseStatusCode: statusCode, responseHeaders: headers,
-                    responseBody: error != nil ? "Error: \(error!.localizedDescription)" : bodyString,
-                    duration: Date().timeIntervalSince(startTime)
+            var finalStatusCode = statusCode
+            var finalHeaders = respHeaders
+            var finalBodyData = error != nil ? ("Error: \(error!.localizedDescription)".data(using: .utf8) ?? Data()) : bodyData
+
+            // Breakpoint — Response direction
+            let shouldBreakResponse: Bool
+            if didBreakOnRequest {
+                shouldBreakResponse = breakOnResponse
+            } else {
+                shouldBreakResponse = self.shouldBreak(method: method, url: url, direction: .response)
+            }
+            if error == nil && shouldBreakResponse {
+                let (decodedBodyString, cleanRespHeaders) = self.decodeAndFormatResponseBody(data: bodyData, headers: respHeaders)
+                let edit = BreakpointEdit(
+                    direction: .response,
+                    method: method,
+                    url: url,
+                    headers: cleanRespHeaders,
+                    body: decodedBodyString,
+                    statusCode: statusCode
                 )
-                self?.onLog(log)
+                if let result = self.pauseForBreakpoint(edit: edit) {
+                    finalStatusCode = result.modified.statusCode ?? statusCode
+                    finalHeaders = result.modified.headers
+                    finalBodyData = result.modified.body.data(using: .utf8) ?? finalBodyData
+                } else {
+                    let dropResp = HTTPParser.buildResponse(statusCode: 503, headers: ["Content-Type": "text/plain", "Connection": "close"],
+                                                           body: "503 Service Unavailable (Aborted by Proxyman Breakpoint)".data(using: .utf8)!)
+                    _ = self.writeToSocket(self.clientFd, data: dropResp)
+                    semaphore.signal()
+                    return
+                }
             }
 
-            let finalBodyData = error != nil ? ("Error: \(error!.localizedDescription)".data(using: .utf8) ?? Data()) : bodyData
-            responseData = HTTPParser.buildResponse(statusCode: statusCode, headers: headers, body: finalBodyData)
+            if let logId {
+                let log = NetworkLog(
+                    id: logId,
+                    method: method, url: url,
+                    requestHeaders: headers,
+                    requestBody: body.loggableString,
+                    responseStatusCode: finalStatusCode, responseHeaders: finalHeaders,
+                    responseBody: error != nil ? "Error: \(error!.localizedDescription)" : finalBodyData.loggableString,
+                    duration: Date().timeIntervalSince(startTime)
+                )
+                self.onLog(log)
+            }
+
+            // Tell client the connection will close to avoid keep-alive mismatch and browser retry loops
+            finalHeaders["Connection"] = "close"
+            finalHeaders.removeValue(forKey: "Keep-Alive")
+            finalHeaders.removeValue(forKey: "keep-alive")
+
+            responseData = HTTPParser.buildResponse(statusCode: finalStatusCode, headers: finalHeaders, body: finalBodyData)
             semaphore.signal()
         }.resume()
 
         semaphore.wait()
         if let resp = responseData { _ = writeToSocket(clientFd, data: resp) }
+    }
+
+    // MARK: - Breakpoint
+
+    /// Pause the current background thread and wait for the user to edit/continue the request.
+    /// Returns the (possibly modified) BreakpointEdit and breakOnResponse flag, or nil if the request was aborted.
+    private func pauseForBreakpoint(edit: BreakpointEdit) -> (modified: BreakpointEdit, breakOnResponse: Bool)? {
+        guard let bpm = breakpointManager else { return (edit, false) }
+        let semaphore = DispatchSemaphore(value: 0)
+        // Use a class wrapper to avoid Swift 6 region-isolation errors with captured var
+        final class ResultBox: @unchecked Sendable {
+            var action: BreakpointAction
+            init(_ action: BreakpointAction) { self.action = action }
+        }
+        let box = ResultBox(.cancel)
+
+        DispatchQueue.main.async {
+            Task { @MainActor in
+                box.action = await bpm.waitForDecision(edit: edit)
+                semaphore.signal()
+            }
+        }
+        // Generous safety timeout (10 minutes) so threads never deadlock indefinitely
+        let waitResult = semaphore.wait(timeout: .now() + 600)
+        if waitResult == .timedOut {
+            return (edit, false)
+        }
+
+        switch box.action {
+        case .execute(let modified, let breakOnResponse):
+            return (modified, breakOnResponse)
+        case .cancel:
+            return (edit, false)
+        case .abort:
+            return nil
+        }
+    }
+
+    /// Decodes raw response data into readable string (formatting JSON with indentation when valid),
+    /// and cleans compression/transfer headers so modified responses can be delivered cleanly.
+    private func decodeAndFormatResponseBody(data: Data, headers: [String: String]) -> (bodyString: String, cleanHeaders: [String: String]) {
+        var cleanHeaders = headers
+        cleanHeaders.removeValue(forKey: "Content-Encoding")
+        cleanHeaders.removeValue(forKey: "content-encoding")
+        cleanHeaders.removeValue(forKey: "Transfer-Encoding")
+        cleanHeaders.removeValue(forKey: "transfer-encoding")
+
+        // 1. Try UTF-8 string
+        if let utf8Str = String(data: data, encoding: .utf8) {
+            // Pretty-print if valid JSON
+            if let obj = try? JSONSerialization.jsonObject(with: data),
+               let prettyData = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]),
+               let prettyStr = String(data: prettyData, encoding: .utf8) {
+                return (prettyStr, cleanHeaders)
+            }
+            return (utf8Str, cleanHeaders)
+        }
+
+        // 2. Try ISO-Latin-1
+        if let latin1 = String(data: data, encoding: .isoLatin1) {
+            return (latin1, cleanHeaders)
+        }
+
+        return (data.loggableString, cleanHeaders)
+    }
+
+    /// Returns true if this request matches any enabled breakpoint rule in the given direction
+    private func shouldBreak(method: String, url: String, direction: BreakpointDirection) -> Bool {
+        guard let bpm = breakpointManager else { return false }
+        return bpm.shouldBreak(method: method, url: url, direction: direction, rules: config.breakpointRules)
     }
 
     // MARK: - Helpers
